@@ -1,1 +1,1 @@
-ghcr.io/volcengine/openviking:v0.5.5
+docker.elastic.co/elasticsearch/elasticsearch:8.11.3
