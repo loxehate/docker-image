@@ -1,1 +1,4 @@
-docker.elastic.co/elasticsearch/elasticsearch:8.11.3
+docker.m.daocloud.io/library/mysql:8.0.40
+docker.m.daocloud.io/library/nats:2.14.2
+docker.m.daocloud.io/apache/kvrocks:2.16.0
+docker.m.daocloud.io/pgsty/silo:RELEASE.2026-08-06T00-00-00Z
