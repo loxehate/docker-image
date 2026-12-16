@@ -57,116 +57,131 @@ jobs:
       uses: docker/setup-buildx-action@v3
 
     - name: Build and push image Aliyun
+      env:
+        # 并发镜像数：1=串行(最稳，便于定位卡在哪个)，2~3=并行(快但抢 CPU/内存)
+        PARALLEL_JOBS: "${{ vars.PARALLEL_JOBS || '1' }}"
+        # 单个镜像超时(秒)：超过就杀掉并标记 TIMEOUT，避免全 job 卡死。0=不超时
+        IMAGE_TIMEOUT_SEC: "${{ vars.IMAGE_TIMEOUT_SEC || '1800' }}"
       run: |
-        # 让 BuildKit 全局走纯文本进度：CI 非 TTY 下默认 tty 模式的进度行会被 \r 覆盖，日志看不到
-        # 命令行 --progress=plain 已经生效，这里用环境变量兜底，确保 push 阶段的层上传进度也逐行打印
+        # ---- BuildKit 走纯文本进度：CI 非 TTY 下 tty 模式的 \r 进度行会被吞掉 ----
         export BUILDKIT_PROGRESS=plain
-        docker login -u $ALIYUN_REGISTRY_USER -p $ALIYUN_REGISTRY_PASSWORD $ALIYUN_REGISTRY
-        # 数据预处理,判断镜像是否重名
+        docker login -u "$ALIYUN_REGISTRY_USER" -p "$ALIYUN_REGISTRY_PASSWORD" "$ALIYUN_REGISTRY"
+
+        echo "::group::配置"
+        echo "PARALLEL_JOBS=$PARALLEL_JOBS  IMAGE_TIMEOUT_SEC=$IMAGE_TIMEOUT_SEC"
+        nproc; free -h; df -hT
+        echo "::endgroup::"
+
+        # ---- 数据预处理1：检测镜像名重名(不同命名空间) ----
         declare -A duplicate_images
         declare -A temp_map
         while IFS= read -r line || [ -n "$line" ]; do
-            # 忽略空行与注释
             [[ -z "$line" ]] && continue
-            if echo "$line" | grep -q '^\s*#'; then
-                continue
-            fi
-            
-            # 获取镜像的完整名称，例如kasmweb/nginx:1.25.3（命名空间/镜像名:版本号）
-            image=$(echo "$line" | awk '{print $NF}')
-            # 将@sha256:等字符删除
-            image="${image%%@*}"
-            echo "image $image"
-            # 获取镜像名:版本号  例如nginx:1.25.3
+            echo "$line" | grep -q '^\s*#' && continue
+            image=$(echo "$line" | awk '{print $NF}'); image="${image%%@*}"
             image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-            echo "image_name_tag $image_name_tag"
-            # 获取命名空间 例如kasmweb,  这里有种特殊情况 docker.io/nginx，把docker.io当成命名空间，也OK
             name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
-            echo "name_space: $name_space"
-            # 这里不要是空值影响判断
-            name_space="${name_space}_"
-            # 获取镜像名例如nginx
+            ns_check="${name_space}_"
             image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
-            echo "image_name: $image_name"
-            
-            # 如果镜像存在于数组中，则添加temp_map
             if [[ -n "${temp_map[$image_name]}" ]]; then
-                 # 如果temp_map已经存在镜像名，判断是不是同一命名空间
-                 if [[ "${temp_map[$image_name]}" != $name_space  ]]; then
-                    echo "duplicate image name: $image_name"
+                if [[ "${temp_map[$image_name]}" != "$ns_check" ]]; then
                     duplicate_images[$image_name]="true"
-                 fi
+                fi
             else
-                # 存镜像的命名空间
-                temp_map[$image_name]=$name_space
-            fi       
+                temp_map[$image_name]="$ns_check"
+            fi
         done < images.txt
-        
-        
-        while IFS= read -r line || [ -n "$line" ]; do
-            # 忽略空行与注释
-            [[ -z "$line" ]] && continue
-            if echo "$line" | grep -q '^\s*#'; then
-                continue
-            fi
-        
-            # 源镜像由下方 buildx 的 FROM 直接拉取，这里不再用 docker pull
-            # （Docker 27+ 会原样保留 OCI zstd 层，push 到 ACR 会触发 blob type invalid）
-            platform=$(echo "$line" | awk -F'--platform[ =]' '{if (NF>1) print $2}' | awk '{print $1}')
-            echo "platform is $platform"
-            # 如果存在架构信息 将架构信息拼到镜像名称前面
-            if [ -z "$platform" ]; then
-                platform_prefix=""
-            else
-                platform_prefix="${platform//\//_}_"
-            fi
-            echo "platform_prefix is $platform_prefix"
-            # 获取镜像的完整名称，例如kasmweb/nginx:1.25.3（命名空间/镜像名:版本号）
-            image=$(echo "$line" | awk '{print $NF}')
 
-            # 获取 镜像名:版本号  例如nginx:1.25.3
+        # ---- 数据预处理2：算好每个镜像的目标名/platform，存入并行数组 ----
+        declare -a IDX_ARR IMG_ARR NEW_ARR PAR_ARR
+        n=0
+        while IFS= read -r line || [ -n "$line" ]; do
+            [[ -z "$line" ]] && continue
+            echo "$line" | grep -q '^\s*#' && continue
+            n=$((n+1))
+            platform=$(echo "$line" | awk -F'--platform[ =]' '{if (NF>1) print $2}' | awk '{print $1}')
+            if [ -z "$platform" ]; then
+                platform_prefix=""; platform_args=""
+            else
+                platform_prefix="${platform//\//_}_"; platform_args="--platform $platform"
+            fi
+            image=$(echo "$line" | awk '{print $NF}')
             image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-            # 获取命名空间 例如kasmweb  这里有种特殊情况 docker.io/nginx，把docker.io当成命名空间，也OK
             name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
-            # 获取镜像名例  例如nginx
             image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
-        
-            name_space_prefix=""
-            # 如果镜像名重名
-            if [[ -n "${duplicate_images[$image_name]}" ]]; then
-               #如果命名空间非空，将命名空间加到前缀
-               if [[ -n "${name_space}" ]]; then
-                  name_space_prefix="${name_space}_"
-               fi
+            ns_prefix=""
+            if [[ -n "${duplicate_images[$image_name]}" && -n "$name_space" ]]; then
+                ns_prefix="${name_space}_"
             fi
-            
-            # 将@sha256:等字符删除
             image_name_tag="${image_name_tag%%@*}"
-            new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$platform_prefix$name_space_prefix$image_name_tag"
-            # 用 buildx 从源镜像重建：把 OCI zstd 层强制重压成 gzip，ACR 才接受
-            #   compression=gzip,force-compression=true 确保层一定是 gzip（根因就是 ACR 拒绝 zstd 层）
-            #   provenance=false/sbom=false 去掉 in-toto attestation 清单（manifest list 里的 unknown/unknown 项）
-            #   --output type=image,push=true 直推 registry；buildx --push 不落本地镜像
-            platform_args=""
-            if [ -n "$platform" ]; then
-                platform_args="--platform $platform"
-            fi
-            echo "docker buildx build $image -> $new_image (gzip 重压缩，兼容 ACR)"
-            printf 'FROM %s\n' "$image" | \
-              docker buildx build \
-                $platform_args \
-                --provenance=false --progress=plain --sbom=false \
-                --output "type=image,push=true,compression=gzip,force-compression=true" \
-                --tag "$new_image" \
-                -
-            echo "开始清理磁盘空间"
-            echo "=============================================================================="
-            df -hT
-            echo "=============================================================================="
-            # buildx 直推不产生本地镜像，无需 docker rmi；层缓存在 runner 生命周期内自动回收
-            echo "磁盘空间清理完毕"
-            echo "=============================================================================="
-            df -hT
-            echo "=============================================================================="     
-            
+            new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$platform_prefix$ns_prefix$image_name_tag"
+            IDX_ARR[$n]=$n
+            IMG_ARR[$n]="$image"
+            NEW_ARR[$n]="$new_image"
+            PAR_ARR[$n]="$platform_args"
         done < images.txt
+        TOTAL=$n
+
+        echo "::group::待处理镜像 ($TOTAL 个)"
+        for i in $(seq 1 "$TOTAL"); do
+            echo "  [${IDX_ARR[$i]}] ${IMG_ARR[$i]}  ->  ${NEW_ARR[$i]}  platform=<${PAR_ARR[$i]}>"
+        done
+        echo "::endgroup::"
+
+        # ---- 单镜像处理函数(后台运行，fork 继承全部变量与函数定义) ----
+        process_one() {
+            local idx="$1" total="$2" image="$3" new_image="$4" platform_args="$5"
+            local tag="[IMG $idx/$total]"
+            echo "$tag START $(date -u +%H:%M:%S) :: $image -> $new_image  platform=<$platform_args>"
+            local t0=$(date +%s)
+            # echo 自带换行；force-compression=true 把 zstd/gzip 层统统重压成 gzip(ACR 只接受 gzip)
+            local build_cmd="echo 'FROM $image' | docker buildx build $platform_args --provenance=false --progress=plain --sbom=false --output 'type=image,push=true,compression=gzip,force-compression=true' --tag '$new_image' -"
+            local rc
+            if [ "$IMAGE_TIMEOUT_SEC" -gt 0 ]; then
+                timeout --kill-after=30 "$IMAGE_TIMEOUT_SEC" bash -c "$build_cmd" 2>&1 | sed "s|^|$tag |"
+                rc=${PIPESTATUS[0]}
+            else
+                bash -c "$build_cmd" 2>&1 | sed "s|^|$tag |"
+                rc=${PIPESTATUS[0]}
+            fi
+            local dur=$(( $(date +%s) - t0 ))
+            if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                echo "::error::$tag TIMEOUT ${dur}s (limit ${IMAGE_TIMEOUT_SEC}s) -> $image"
+                echo "TIMEOUT|$image|${dur}s" >> /tmp/img_results.txt
+            elif [ "$rc" -ne 0 ]; then
+                echo "::error::$tag FAIL rc=$rc ${dur}s -> $image"
+                echo "FAIL|$image|${dur}s" >> /tmp/img_results.txt
+            else
+                echo "$tag OK ${dur}s -> $new_image"
+                echo "OK|$image|${dur}s" >> /tmp/img_results.txt
+            fi
+        }
+
+        : > /tmp/img_results.txt
+        max_parallel=${PARALLEL_JOBS:-1}
+        [ "$max_parallel" -lt 1 ] && max_parallel=1
+        running=0
+        echo "::group::构建进度 (并发=$max_parallel)"
+        for i in $(seq 1 "$TOTAL"); do
+            process_one "${IDX_ARR[$i]}" "$TOTAL" "${IMG_ARR[$i]}" "${NEW_ARR[$i]}" "${PAR_ARR[$i]}" &
+            running=$((running+1))
+            if [ "$running" -ge "$max_parallel" ]; then
+                wait -n
+                running=$((running-1))
+            fi
+        done
+        wait
+        echo "::endgroup::"
+
+        # ---- 汇总报告 ----
+        echo "::group::===== 汇总 ====="
+        cat /tmp/img_results.txt
+        echo "---- 统计 ----"
+        awk -F'|' '{c[$1]++} END {for (k in c) print k": "c[k]}' /tmp/img_results.txt
+        echo "::endgroup::"
+
+        # 有失败/超时则让 job 失败
+        if grep -qE '^(FAIL|TIMEOUT)\|' /tmp/img_results.txt; then
+            echo "::error::部分镜像失败/超时，详见汇总"
+            exit 1
+        fi
