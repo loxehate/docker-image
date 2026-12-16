@@ -156,7 +156,7 @@ jobs:
               docker buildx build \
                 $platform_args \
                 --provenance=false --progress=plain --sbom=false \
-                --output "type=image,push=true,compression=gzip,force-compression=true" \
+                --output "type=image,push=true,compression=gzip" \
                 --tag "$new_image" \
                 -
             echo "开始清理磁盘空间"
