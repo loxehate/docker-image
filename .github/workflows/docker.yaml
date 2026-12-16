@@ -58,6 +58,9 @@ jobs:
 
     - name: Build and push image Aliyun
       run: |
+        # 让 BuildKit 全局走纯文本进度：CI 非 TTY 下默认 tty 模式的进度行会被 \r 覆盖，日志看不到
+        # 命令行 --progress=plain 已经生效，这里用环境变量兜底，确保 push 阶段的层上传进度也逐行打印
+        export BUILDKIT_PROGRESS=plain
         docker login -u $ALIYUN_REGISTRY_USER -p $ALIYUN_REGISTRY_PASSWORD $ALIYUN_REGISTRY
         # 数据预处理,判断镜像是否重名
         declare -A duplicate_images
