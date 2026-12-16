@@ -152,7 +152,7 @@ jobs:
             printf 'FROM %s\n' "$image" | \
               docker buildx build \
                 $platform_args \
-                --provenance=false --sbom=false \
+                --provenance=false --progress=plain --sbom=false \
                 --output "type=image,push=true,compression=gzip,force-compression=true" \
                 --tag "$new_image" \
                 -
