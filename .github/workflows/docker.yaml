@@ -107,8 +107,8 @@ jobs:
                 continue
             fi
         
-            echo "docker pull $line"
-            docker pull $line
+            # 源镜像由下方 buildx 的 FROM 直接拉取，这里不再用 docker pull
+            # （Docker 27+ 会原样保留 OCI zstd 层，push 到 ACR 会触发 blob type invalid）
             platform=$(echo "$line" | awk -F'--platform[ =]' '{if (NF>1) print $2}' | awk '{print $1}')
             echo "platform is $platform"
             # 如果存在架构信息 将架构信息拼到镜像名称前面
@@ -140,16 +140,27 @@ jobs:
             # 将@sha256:等字符删除
             image_name_tag="${image_name_tag%%@*}"
             new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$platform_prefix$name_space_prefix$image_name_tag"
-            echo "docker tag $image $new_image"
-            docker tag $image $new_image
-            echo "docker push $new_image"
-            docker push $new_image
+            # 用 buildx 从源镜像重建：把 OCI zstd 层强制重压成 gzip，ACR 才接受
+            #   compression=gzip,force-compression=true 确保层一定是 gzip（根因就是 ACR 拒绝 zstd 层）
+            #   provenance=false/sbom=false 去掉 in-toto attestation 清单（manifest list 里的 unknown/unknown 项）
+            #   --output type=image,push=true 直推 registry；buildx --push 不落本地镜像
+            platform_args=""
+            if [ -n "$platform" ]; then
+                platform_args="--platform $platform"
+            fi
+            echo "docker buildx build $image -> $new_image (gzip 重压缩，兼容 ACR)"
+            printf 'FROM %s\n' "$image" | \
+              docker buildx build \
+                $platform_args \
+                --provenance=false --sbom=false \
+                --output "type=image,push=true,compression=gzip,force-compression=true" \
+                --tag "$new_image" \
+                -
             echo "开始清理磁盘空间"
             echo "=============================================================================="
             df -hT
             echo "=============================================================================="
-            docker rmi $image
-            docker rmi $new_image
+            # buildx 直推不产生本地镜像，无需 docker rmi；层缓存在 runner 生命周期内自动回收
             echo "磁盘空间清理完毕"
             echo "=============================================================================="
             df -hT
