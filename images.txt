@@ -1,1 +1,8 @@
-postgres:16
+axllent/mailpit:v1
+valkey/valkey:8.1
+postgres:15
+penpotapp/exporter:2.18
+penpotapp/mcp:2.18
+penpotapp/admin-console:2.18
+penpotapp/frontend:2.18
+penpotapp/backend:2.18
