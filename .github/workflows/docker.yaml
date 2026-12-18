@@ -128,22 +128,79 @@ jobs:
         done
         echo "::endgroup::"
 
+        # ---- 检测源镜像是否含 zstd 层 ----
+        # 思路：拉 manifest(list) 逐层看 mediaType；含 tar+zstd 就返回 0，否则 1。
+        # 失败时保守当作"含 zstd"（宁可多压一次，也不要再撞 blob type invalid）。
+        has_zstd_layer() {
+            local image="$1" tmp
+            tmp=$(mktemp -d)
+            docker buildx imagetools inspect --raw "$image" > "$tmp/raw.json" 2>/dev/null || return 0
+            # raw 可能是 manifest list（含 manifests[]）或单 manifest（含 layers[]）。
+            # 递归收集所有 digest 再逐个 inspect，检查 layers[].mediaType。
+            local blob zstd_hits
+            zstd_hits=$(grep -o 'vnd\.oci\.image\.layer\.v1\.tar+zstd' "$tmp/raw.json" | wc -l)
+            if [ "$zstd_hits" -gt 0 ]; then
+                rm -rf "$tmp"; return 0
+            fi
+            # manifest list：抓子 manifest digest 逐个看
+            grep -o 'sha256:[0-9a-f]\{64\}' "$tmp/raw.json" | sort -u | while read -r d; do
+                docker buildx imagetools inspect --raw "$image@$d" 2>/dev/null
+            done > "$tmp/children.json"
+            zstd_hits=$(grep -o 'vnd\.oci\.image\.layer\.v1\.tar+zstd' "$tmp/children.json" | wc -l)
+            rm -rf "$tmp"
+            [ "$zstd_hits" -gt 0 ] && return 0 || return 1
+        }
+
+        # ---- 执行一次 buildx 构建 ----
+        # 参数: $1=force(true/false) $2=image $3=new_image $4=platform_args $5=tag $6=logfile
+        # 返回码即构建结果；add -a 追加日志到 logfile，控制台照常带前缀输出
+        run_build() {
+            local force="$1" image="$2" new_image="$3" platform_args="$4" tag="$5" log="$6"
+            local output_opt="type=image,push=true,compression=gzip"
+            [ "$force" = "true" ] && output_opt="type=image,push=true,compression=gzip,force-compression=true"
+            local build_cmd="echo 'FROM $image' | docker buildx build $platform_args --provenance=false --progress=plain --sbom=false --output '$output_opt' --tag '$new_image' -"
+            local rc
+            if [ "$IMAGE_TIMEOUT_SEC" -gt 0 ]; then
+                timeout --kill-after=30 "$IMAGE_TIMEOUT_SEC" bash -c "$build_cmd" 2>&1 | tee -a "$log" | sed "s|^|$tag |"
+                rc=${PIPESTATUS[0]}
+            else
+                bash -c "$build_cmd" 2>&1 | tee -a "$log" | sed "s|^|$tag |"
+                rc=${PIPESTATUS[0]}
+            fi
+            return "$rc"
+        }
+
         # ---- 单镜像处理函数(后台运行，fork 继承全部变量与函数定义) ----
+        # 默认普通 compression=gzip；若失败且日志含 blob type invalid，则检测 zstd 并用 force 重试
         process_one() {
             local idx="$1" total="$2" image="$3" new_image="$4" platform_args="$5"
             local tag="[IMG $idx/$total]"
             echo "$tag START $(date -u +%H:%M:%S) :: $image -> $new_image  platform=<$platform_args>"
             local t0=$(date +%s)
-            # echo 自带换行；force-compression=true 把 zstd/gzip 层统统重压成 gzip(ACR 只接受 gzip)
-            local build_cmd="echo 'FROM $image' | docker buildx build $platform_args --provenance=false --progress=plain --sbom=false --output 'type=image,push=true,compression=gzip,force-compression=true' --tag '$new_image' -"
-            local rc
-            if [ "$IMAGE_TIMEOUT_SEC" -gt 0 ]; then
-                timeout --kill-after=30 "$IMAGE_TIMEOUT_SEC" bash -c "$build_cmd" 2>&1 | sed "s|^|$tag |"
-                rc=${PIPESTATUS[0]}
-            else
-                bash -c "$build_cmd" 2>&1 | sed "s|^|$tag |"
-                rc=${PIPESTATUS[0]}
+            local log="/tmp/build_${idx}.log"
+            : > "$log"
+
+            # 第 1 次：普通 gzip（快）
+            echo "$tag PASS1 compression=gzip (no force)"
+            run_build "false" "$image" "$new_image" "$platform_args" "$tag" "$log"
+            local rc=$?
+
+            # 失败且是 ACR 拒收 zstd → 检测并 force 重试
+            if [ "$rc" -ne 0 ] && grep -qi 'blob type invalid' "$log"; then
+                echo "$tag PASS1 blob type invalid -> 检测 zstd 层"
+                local zstd_note="unknown"
+                if has_zstd_layer "$image"; then
+                    zstd_note="has_zstd"
+                    echo "$tag 检测到 zstd 层 -> 用 force-compression=true 重试"
+                else
+                    zstd_note="no_zstd_guess"
+                    echo "$tag 未检测到 zstd 层，但保守起见仍用 force 重试"
+                fi
+                echo "$tag PASS2 compression=gzip + force-compression=true ($zstd_note)"
+                run_build "true" "$image" "$new_image" "$platform_args" "$tag" "$log"
+                rc=$?
             fi
+
             local dur=$(( $(date +%s) - t0 ))
             if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
                 echo "::error::$tag TIMEOUT ${dur}s (limit ${IMAGE_TIMEOUT_SEC}s) -> $image"
