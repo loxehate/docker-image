@@ -1,3 +1,1 @@
-apachepulsar/pulsar:3.0.2
-logstash:8.17.10
-elasticsearch:8.17.10
+zookeeper:3.9.5
