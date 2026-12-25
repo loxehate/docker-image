@@ -1,1 +1,3 @@
-ghcr.io/netbox-community/netbox:feature-5.1.2
+docker.io/netboxcommunity/netbox:v4.7-5.1.2
+docker.io/postgres:18-alpine
+docker.io/valkey/valkey:9.1-alpine
