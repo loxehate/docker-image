@@ -1,1 +1,1 @@
-zookeeper:3.9.5
+ghcr.io/netbox-community/netbox:feature-5.1.2
