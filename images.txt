@@ -1,3 +1,1 @@
-docker.io/langfuse/langfuse-worker:4
-docker.langfuse.com/langfuse/langfuse:4
-docker.langfuse.com/langfuse/ai-gateway:4
+docker.langfuse.com/langfuse/langfuse-worker:4
